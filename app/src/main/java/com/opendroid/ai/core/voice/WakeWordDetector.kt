@@ -16,6 +16,7 @@ class WakeWordDetector(private val context: Context) {
     private var intent: Intent? = null
     private var onWakeWordDetectedCallback: (() -> Unit)? = null
     private var isListening = false
+    private var wakeWordTriggered = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val restartRunnable = Runnable {
@@ -29,7 +30,7 @@ class WakeWordDetector(private val context: Context) {
     private fun initializeRecognizer() {
         intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.forLanguageTag("fa-IR"))
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
     }
@@ -37,14 +38,14 @@ class WakeWordDetector(private val context: Context) {
     fun startListening(onWakeWordDetected: () -> Unit) {
         if (isListening) return
         this.onWakeWordDetectedCallback = onWakeWordDetected
+        wakeWordTriggered = false
         isListening = true
         startSpeechListening()
     }
 
     private fun startSpeechListening() {
-        if (!isListening) return
+        if (!isListening || wakeWordTriggered) return
 
-        // Clean up previous instance before creating a new one
         cleanupRecognizer()
 
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -65,34 +66,24 @@ class WakeWordDetector(private val context: Context) {
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
-            
+
             override fun onError(error: Int) {
-                // Restart listening loop on error or timeout after a delay
                 scheduleRestart()
             }
 
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (matches != null) {
-                    for (match in matches) {
-                        if (match.contains("opendroid", ignoreCase = true) || match.contains("open droid", ignoreCase = true)) {
-                            triggerWakeWord()
-                            break
-                        }
-                    }
+                if (matches.orEmpty().any(::containsWakeWord)) {
+                    triggerWakeWord()
+                } else {
+                    scheduleRestart()
                 }
-                scheduleRestart()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (matches != null) {
-                    for (match in matches) {
-                        if (match.contains("opendroid", ignoreCase = true) || match.contains("open droid", ignoreCase = true)) {
-                            triggerWakeWord()
-                            break
-                        }
-                    }
+                if (matches.orEmpty().any(::containsWakeWord)) {
+                    triggerWakeWord()
                 }
             }
 
@@ -106,14 +97,28 @@ class WakeWordDetector(private val context: Context) {
         }
     }
 
+    private fun containsWakeWord(phrase: String): Boolean {
+        val normalized = phrase.lowercase(Locale.ROOT)
+            .replace('ي', 'ی')
+            .replace('ك', 'ک')
+        return normalized.contains("اونیکس") ||
+            normalized.contains("اونيكس") ||
+            normalized.contains("onyx") ||
+            normalized.contains("onix") ||
+            normalized.contains("opendroid") ||
+            normalized.contains("open droid")
+    }
+
     private fun triggerWakeWord() {
+        if (wakeWordTriggered) return
+        wakeWordTriggered = true
+        handler.removeCallbacks(restartRunnable)
         onWakeWordDetectedCallback?.invoke()
     }
 
     private fun scheduleRestart() {
         handler.removeCallbacks(restartRunnable)
-        if (isListening) {
-            // Post restart with 1000ms delay to let the audio system settle and prevent rapid flickering/beeping
+        if (isListening && !wakeWordTriggered) {
             handler.postDelayed(restartRunnable, 1000)
         }
     }
@@ -130,6 +135,7 @@ class WakeWordDetector(private val context: Context) {
 
     fun stopListening() {
         isListening = false
+        wakeWordTriggered = false
         handler.removeCallbacks(restartRunnable)
         cleanupRecognizer()
         onWakeWordDetectedCallback = null
