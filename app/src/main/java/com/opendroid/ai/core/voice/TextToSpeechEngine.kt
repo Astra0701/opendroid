@@ -35,22 +35,13 @@ class TextToSpeechEngine(
     private var isInitialized = false
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-
-    // Bumped by stop(). A speak() started under an older generation must not play
-    // anything, including the local fallback, once its fetch or playback unwinds.
     private val generation = AtomicLong()
     @Volatile private var inFlightCall: Call? = null
-
-    // The player and the cached clip it plays are replaced and released together.
     private val playerLock = Any()
     private var mediaPlayer: MediaPlayer? = null
     private var currentClip: File? = null
-
-    // deleteOnExit never runs on Android, so clips from earlier processes are still here.
-    // speak() waits for this so it cannot delete a clip that is about to play.
     private val staleClipCleanup = scope.launch { deleteCachedClips() }
 
-    /** Called on the main thread with the id speak() returned, when that utterance ends. */
     var onCompletionListener: ((utteranceId: String) -> Unit)? = null
 
     init {
@@ -58,52 +49,47 @@ class TextToSpeechEngine(
         tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
-                mainHandler.post {
-                    onCompletionListener?.invoke(utteranceId.orEmpty())
-                }
+                mainHandler.post { onCompletionListener?.invoke(utteranceId.orEmpty()) }
             }
             override fun onError(utteranceId: String?) {
-                mainHandler.post {
-                    onCompletionListener?.invoke(utteranceId.orEmpty())
-                }
+                mainHandler.post { onCompletionListener?.invoke(utteranceId.orEmpty()) }
             }
         })
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val result = tts?.setLanguage(Locale.getDefault())
-            if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
+            val persian = Locale.forLanguageTag("fa-IR")
+            val result = tts?.setLanguage(persian)
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val fallback = tts?.setLanguage(Locale.getDefault())
+                isInitialized = fallback != TextToSpeech.LANG_MISSING_DATA &&
+                    fallback != TextToSpeech.LANG_NOT_SUPPORTED
+            } else {
                 isInitialized = true
             }
         }
     }
 
-    /**
-     * Speaks [text] and returns [utteranceId], which [onCompletionListener] receives when
-     * this utterance, and not some other one, finishes.
-     */
     fun speak(text: String, utteranceId: String = UUID.randomUUID().toString()): String {
         val speechGeneration = generation.get()
         scope.launch {
             staleClipCleanup.join()
             val config = settingsRepository.llmConfig.first()
             val apiKey = config.elevenLabsApiKey
-            val voiceId = config.elevenLabsVoiceId.ifEmpty { "21m00Tcm4TlvDq8ikWAM" } // default Rachel voice
+            val voiceId = config.elevenLabsVoiceId.ifEmpty { "21m00Tcm4TlvDq8ikWAM" }
 
             if (apiKey.isNotEmpty()) {
                 try {
                     val success = playElevenLabsTts(text, apiKey, voiceId, utteranceId, speechGeneration)
                     if (success) return@launch
                 } catch (e: Exception) {
-                    // Fallback to local TTS if ElevenLabs fails
+                    // Fall back to Android's installed Persian TTS voice.
                 }
             }
 
-            // Local fallback — must run on main thread. Not after stop(): a cancelled
-            // ElevenLabs fetch fails, and must not turn into local speech.
             if (isInitialized && generation.get() == speechGeneration) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
                     tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 }
             }
@@ -149,12 +135,9 @@ class TextToSpeechEngine(
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) return false
-
                 val clip = File.createTempFile(CLIP_PREFIX, CLIP_SUFFIX, context.cacheDir)
                 try {
-                    FileOutputStream(clip).use { fos ->
-                        response.body.byteStream().copyTo(fos)
-                    }
+                    FileOutputStream(clip).use { fos -> response.body.byteStream().copyTo(fos) }
                 } catch (e: Exception) {
                     clip.delete()
                     throw e
@@ -165,7 +148,6 @@ class TextToSpeechEngine(
                         clip.delete()
                         return true
                     }
-                    // Replacing a clip mid-play releases it, which fires no completion.
                     releasePlayerLocked()
                     val player = MediaPlayer()
                     mediaPlayer = player
@@ -195,9 +177,7 @@ class TextToSpeechEngine(
         synchronized(playerLock) {
             if (mediaPlayer === player) releasePlayerLocked()
         }
-        mainHandler.post {
-            onCompletionListener?.invoke(utteranceId)
-        }
+        mainHandler.post { onCompletionListener?.invoke(utteranceId) }
     }
 
     private fun releasePlayerLocked() {
@@ -213,7 +193,6 @@ class TextToSpeechEngine(
         }?.forEach { it.delete() }
     }
 
-    /** Silences speech in progress and drops any ElevenLabs clip still being fetched. */
     fun stop() {
         generation.incrementAndGet()
         inFlightCall?.cancel()
